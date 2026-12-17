@@ -1,10 +1,41 @@
 # Changelog
 
-All notable changes to Babelea will be documented in this file.
+All notable changes to Babelea / Babelea-Genius will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.4.0-genius.1] - 2026-12-17
+
+### Added
+- **Phase G1 — Academic & Formal Proof Corpus Extraction (`src/ingest/html_clean.rs`, `src/research/`, Issues #1–#5, PR #25)**:
+  - Linear-time $O(|\text{HTML}|)$ scientific HTML cleaner and TeX restorer (`normalize_scientific_html`, `CleanedScientificHtml`) restoring single canonical `$LaTeX$` / `$$LaTeX$$` spans from `ar5iv`/LaTeXML (`<math alttext="...">`) and KaTeX/MathJax (`<annotation encoding="application/x-tex">`), stripping duplicate visual/assistive math DOM trees (`katex-html`, `MJX_Assistive_MathML`, `mjx-assistive-mml`, `MathJax_Preview`, `ltx_role_QED`), preserving theorem `#fragment` anchors, and integrating directly with `IngestGate`.
+  - Structural `ResearchDocIR` preserving 11 `OccurrenceRole` variants (`Theorem`, `Lemma`, `Proposition`, `Corollary`, `Assumption`, `Definition`, `Proof`, `Prose`, `CaseClause`, `TableCell`, `ExperimentResult`), `scope_path`, exact half-open UTF-8 `byte_span`, 7 uncertainty/taint bitflags, multi-file LaTeX `\input`/`\include` discovery, safe non-recursive zero-argument preamble symbol macro expansion, and cross-file `\Cref` / `% babelea:requires` `DependencyKind::Requires` DAGs.
+  - Lean 4 lexical & structural analyzer (`src/research/lean.rs`) tracking `namespace` / `section` / `mutual` / `end` scopes, descending into `s!"..."` / `m!"..."` / `f!"..."` `{expr}` interpolations, and propagating `UNPROVED_HOLE` (`sorry`, `admit`, `sorryAx`) and `UNTRUSTED_AXIOM` (`axiom`, `constant`, `opaque`, `extern`, `implemented_by`, `native_decide`) transitively across `Requires` edges.
+  - `.bres` v1 sidecar wire format (`BRES\x01\x00\x00\x00` + trailing 32-byte SHA-256) and `MultiShardResearchStore` (`ShardConfig`, `BmanifestV3`) lifting single-pack ceilings and reflecting live `.btomb` / `OverlayEngine` tombstones in real time.
+- **Phase G2 — Math Relation Index, Paraphrase Suppression, 4-Mode Budget Packer & Σ Bridge (`src/genius_query/`, Issues #6–#9, PR #26)**:
+  - `MathRelIndex` canonicalizing LaTeX ↔ Unicode Greek letters, blackboard sets, subscripts/superscripts, and reversed/chained directional inequalities (`x < y` ↔ `y > x`, `a \le b` ↔ `b \ge a`).
+  - 24-band MinHash LSH `ColdStartIndex` suppressing repetitive paraphrase floods while protecting occurrences with distinct premise closures, scope bindings, polarities, or constants.
+  - `compute_context_sha256` transitive premise-closure SHA-256 digest (`Requires`, `CaseOf`, `Defines`) and 4-mode strict `.bvocab` / `O200kTokenizer` token-budget packer (`explore`, `proof`, `counterexample`, `ml`) guaranteeing `used_tokens <= budget_tokens` and atomic premise-closure rollback.
+  - Zero-duplicate-solver Babelea Σ bridge (`sigma_bridge.rs`) lowering cross-paper variable aliases (`ScopedVar`), 12-decimal fixed-point order constraints, and scope bindings into `unsat_engine` / `muc_trace` for 1-minimal MUC extraction, `vacuous` premise detection, and non-double-counting diamond-DAG `FrontierReport` analysis.
+- **Phase G3 — Verification-Backed `TrustLedger` & 3-Tier Sybil-Resistant Scoring (`src/trust/`, Issues #10–#13, PR #24)**:
+  - Hardware SHA-NI accelerated (`Hasher256`) canonical JSONL SHA-256 hash-chained `TrustLedger` with $O(N)$ fail-closed `verify_chain()` and automatic `stale_context` invalidation on `context_sha256` drift.
+  - 3-Tier `TrustSummary` strictly isolating Tier 1 (`DeterministicProof`: `FormalPass`, `Reproduced`, minus `Refuted`), Tier 2 (`BackedTrust`: OpenReview `PeerReviewBaseline` + artifact/span-backed votes with per-principal dedup and $\sqrt{n}$ per-`org_domain` damping), and Tier 3 (`CommunityHype`: $\ln(1+n)$ isolated from `proof_eligible`), plus cycle-safe BFS transitive dependency demotion.
+  - CLI subcommands (`genius-trust-verify`, `genius-trust-inspect`, `genius-endorse`, `genius-verify-receipt`) and MCP tools (`babelea_genius_trust_inspect`, `babelea_genius_endorse`), complemented by unified `genius-build`, `genius-query`, `genius-compose`, `genius-frontier`, `genius-audit-lean`, and `genius-serve-hosted` workflows and `babelea_genius_query` / `babelea_genius_frontier` / `babelea_genius_compose` MCP interfaces.
+- **Phase G4 — License-Compliant Corpus Pipelines (`src/corpus/`, Issues #14–#17, PR #22)**:
+  - OpenReview API v2 & legacy v1 dual-schema connector enforcing `readers: ["everyone"]`, reconstructing `OfficialReview -> AuthorRebuttal -> Comment` trees, and attaching `CC0-1.0` / `CC-BY-4.0` `LicenseProvenance`.
+  - arXiv OAI-PMH & Atom XML parser, fail-closed `classify_arxiv_license` (`PermissiveRedistributable` vs `RestrictedNonExclusive`), and `IngestionMode::HostedPublicShard` full-text prose stripping gate.
+  - Lean 4 / Mathlib4 (`Apache-2.0`) `import` DAG batch indexer (`MathlibShardManifest`) and isolated `KernelAxiomAuditor` (`#print axioms` runner enforcing `propext`, `Quot.sound`, `Classical.choice` and unconditionally rejecting `sorryAx`).
+- **Phase G5 — Hosted Babelea-Genius Server Platform (`src/hosted/`, Issues #18–#21, PR #23)**:
+  - Pure-Rust bounded-threadpool HTTP/1.1 & Streamable MCP `HostedGateway` (`GET /healthz`, `POST /mcp`, `POST /v1/votes`, `DELETE /v1/votes`, `POST /v1/admin/receipts`, `GET /v1/papers/<id>/trust`, `GET /v1/claims/<occ_id>/badge`, `GET /v1/audit`).
+  - Pure-Rust RFC 2104 `hmac_sha256`, constant-time `ct_eq_32`, and `SignedActorToken` (`bg1.<claims_b64url>.<hmac_hex64>`) researcher authentication (`GitHub`, `Orcid`, `OpenReview`), `TokenBucketRateLimiter` (`429` + `Retry-After`), and SHA-256 hash-chained `AuditLog`.
+- **Package Metadata & Bilingual Documentation**: Bumped `babelea` crate version to `0.4.0` (`0` default external crates), updated `repository` to `https://github.com/Babelea/Babelea-Genius`, and authored bilingual `README.md`, `README.ja.md`, `docs/GENIUS.md`, and `docs/GENIUS.ja.md`.
+
+### Security & Adversarial Hardening
+- **Adversarial HTML & LaTeX Input Hardening**: Bounded HTML entity lookahead (`MAX_ENTITY_LOOKAHEAD = 12`) and stack-allocated open-tag counters prevent quadratic blowup or stack overflow on 50,000+ unclosed tags; LaTeX `\input`/`\include` strictly rejects `..`, absolute paths, `~`, backslashes, Windows drive prefixes, NUL bytes, and import cycles without executing arbitrary TeX macros.
+- **Lean 4 Escape & Kernel Injection Defenses**: Recursive `{expr}` scanning inside `s!"..."`/`m!"..."`/`f!"..."` catches interpolated `sorry` escapes; `KernelAxiomAuditor` validates Lean module/declaration identifiers against code injection before spawning isolated temporary `#print axioms` harnesses with hard wall-clock timeouts and output byte caps.
+- **Sybil, Forgery & Actor-Spoofing Prevention**: Unaffiliated principals without `org_domain` share `"__unaffiliated__"` so omitting organization metadata cannot bypass $\sqrt{n}$ Tier-2 damping; zeroed `[0u8; 32]` receipt/endorsement digests and unbacked disputes fail closed; MCP strictly blocks Tier-1 `DeterministicReceipt` forgery, `HostVerifier` impersonation, and unbound `.jsonl` path traversal; `HostedGateway` rejects mismatched `--actor` / `X-Actor` / body actor hints against `SignedActorToken` with `403 Forbidden`, enforces pre-allocation `Content-Length` and chunked-transfer `413` caps, blocks all write RPCs on public `POST /mcp`, and drops non-`"everyone"` OpenReview notes/subtrees and non-CC arXiv body prose under `HostedPublicShard`.
 
 ## [0.2.0] - 2026-12-16
 
