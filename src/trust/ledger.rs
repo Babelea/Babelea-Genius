@@ -1505,7 +1505,9 @@ impl TrustLedger {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("ledger.jsonl");
-        let tmp_name = format!(".{file_name}.tmp.{}.{nanos}", std::process::id());
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{nanos}.{seq}", std::process::id());
         let tmp_path = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
             _ => std::path::PathBuf::from(tmp_name),
@@ -1517,7 +1519,17 @@ impl TrustLedger {
             f.write_all(payload.as_bytes())?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp_path, path)?;
+            let mut ren_attempt = 0u32;
+            loop {
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => break,
+                    Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && ren_attempt < 25 => {
+                        ren_attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -1787,7 +1799,10 @@ impl LedgerFileLock {
                     let _ = write!(f, "{}", std::process::id());
                     return Ok(Self { lock_path });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
                     if std::time::Instant::now() >= deadline {
                         return Err(TrustLedgerError::Io(format!(
                             "timed out acquiring exclusive ledger lock {}",

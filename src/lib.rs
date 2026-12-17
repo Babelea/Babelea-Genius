@@ -21,6 +21,7 @@ pub mod entities;
 pub mod fact;
 pub mod federated;
 pub mod ffi;
+pub mod genius_pipeline;
 pub mod genius_query;
 pub mod hosted;
 pub mod index;

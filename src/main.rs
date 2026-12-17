@@ -2408,6 +2408,12 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea genius-trust-inspect <ledger.jsonl> --occ <id> [--scope <scope>] [--context-sha256 <hex>] [--min-tier <1|2|3>] [--paper-id <id>] [--dep <occ:prem1,prem2>] [--json]\n  \
      babelea genius-endorse <ledger.jsonl> --occ <id> [--scope <scope>] --context-sha256 <hex> --actor <provider:id[:org]> --kind <upvote|endorse|dispute> [--artifact-sha256 <hex>] [--repo-commit <sha>] [--counterexample-span <start..end>] [--note <text>] [--json]\n  \
      babelea genius-verify-receipt <ledger.jsonl> --occ <id> [--scope <scope>] --context-sha256 <hex> --outcome <formal_pass|reproduced|refuted|check_failed> --plan-sha256 <hex> --artifact-sha256 <hex> [--actor <provider:id[:org]>] [--json]\n  \
+     babelea genius-build <input_dir_or_file> <output.bpack> [--mode <hosted-public|local-personal>] [--ledger <ledger.jsonl>] [--openreview-dir <dir>] [--arxiv-xml <file>] [--pack <name>] [--max-shard-bytes <N>] [--json]\n  \
+     babelea genius-query <pack.bpack> <query> [--mode <explore|proof|counterexample|ml>] [--budget <N>] [--top-k <K>] [--ledger <ledger.jsonl>] [--min-tier <1|2|3>] [--scope <k=v,...>] [--json]\n  \
+     babelea genius-compose <pack.bpack> --roots <occ1,occ2,...> [--aliases <json>] [--scopes <json>] [--json]\n  \
+     babelea genius-frontier <pack.bpack> [--ledger <ledger.jsonl>] [--targets <occ1,occ2,...>] [--limit <N>] [--json]\n  \
+     babelea genius-audit-lean --module <ModName> --decl <DeclName> [--lean-bin <path>] [--work-dir <dir>] [--ledger <ledger.jsonl>] [--occ <id>] [--context-sha256 <hex>] [--json]\n  \
+     babelea genius-serve-hosted <pack1.bpack[,pack2.bpack...]> [--bind <host:port>] [--ledger <ledger.jsonl>] [--secret-env <ENV_VAR>] [--workers <N>] [--rate-capacity <N>] [--rate-refill <F>]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -3975,6 +3981,566 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        "genius-build" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let input_p = expand_tilde_path(require_positional(&args, 1));
+            let output_p = expand_tilde_path(require_positional(&args, 2));
+            let mut build_cfg = babelea::genius_pipeline::GeniusBuildConfig::new(input_p, output_p);
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" => {
+                        let raw = require_flag_value(&args, i);
+                        build_cfg.mode = babelea::genius_pipeline::parse_ingestion_mode(raw)
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-build error: {e}");
+                                std::process::exit(2);
+                            });
+                        i += 2;
+                    }
+                    "--ledger" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        build_cfg.ledger_path = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--openreview-dir" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        build_cfg.openreview_dir = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--arxiv-xml" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        build_cfg.arxiv_xml = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--pack" => {
+                        build_cfg.pack_name = require_flag_value(&args, i).to_string();
+                        i += 2;
+                    }
+                    "--max-shard-bytes" => {
+                        let raw = require_flag_value(&args, i);
+                        let n = raw.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("genius-build error: invalid --max-shard-bytes '{raw}'");
+                            std::process::exit(2);
+                        });
+                        if n == 0 {
+                            eprintln!("genius-build error: --max-shard-bytes must be > 0");
+                            std::process::exit(2);
+                        }
+                        build_cfg.shard_config.max_extracted_bytes_per_shard = n;
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let tok = resolve_cli_tokenizer();
+            let rep = babelea::genius_pipeline::build_genius_shards(&build_cfg, &tok)
+                .unwrap_or_else(|e| {
+                    eprintln!("genius-build error: {e}");
+                    std::process::exit(1);
+                });
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                println!(
+                    "genius-build: output={} shards={} docs={} occurrences={} arxiv_stripped={} openreview_forums={} dropped_private={} ledger_epochs={}",
+                    rep.output_bpack.display(),
+                    rep.num_shards,
+                    rep.total_docs,
+                    rep.total_occurrences,
+                    rep.arxiv_restricted_stripped.len(),
+                    rep.openreview_forums,
+                    rep.openreview_dropped_non_public,
+                    rep.ledger_epochs
+                );
+            }
+        }
+        "genius-query" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let pack_p = expand_tilde_path(require_positional(&args, 1));
+            let query_raw = &args[2];
+            if query_raw.is_empty() || query_raw == "-" || query_raw.starts_with("--") {
+                usage();
+            }
+            let query = query_raw.clone();
+            let mut mode = babelea::genius_query::GeniusQueryMode::Explore;
+            let mut budget = 512usize;
+            let mut top_k = 32usize;
+            let mut ledger_p: Option<std::path::PathBuf> = None;
+            let mut min_tier: Option<babelea::trust::GeniusTrustTier> = None;
+            let mut scope = babelea::genius_query::ClaimScope::empty();
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" => {
+                        let raw = require_flag_value(&args, i);
+                        mode = raw
+                            .parse::<babelea::genius_query::GeniusQueryMode>()
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-query error: {e}");
+                                std::process::exit(2);
+                            });
+                        i += 2;
+                    }
+                    "--budget" => {
+                        let raw = require_flag_value(&args, i);
+                        budget = raw.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("genius-query error: invalid --budget '{raw}'");
+                            std::process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--top-k" => {
+                        let raw = require_flag_value(&args, i);
+                        top_k = raw.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("genius-query error: invalid --top-k '{raw}'");
+                            std::process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--ledger" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        ledger_p = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--min-tier" => {
+                        let raw = require_flag_value(&args, i);
+                        let n = raw.parse::<u8>().unwrap_or_else(|_| {
+                            eprintln!("genius-query error: invalid --min-tier '{raw}' (expected 1, 2, or 3)");
+                            std::process::exit(2);
+                        });
+                        min_tier = Some(babelea::trust::GeniusTrustTier::from_u8(n).unwrap_or_else(|| {
+                            eprintln!("genius-query error: --min-tier must be 1, 2, or 3 (got {n})");
+                            std::process::exit(2);
+                        }));
+                        i += 2;
+                    }
+                    "--scope" => {
+                        let raw = require_flag_value(&args, i);
+                        scope = babelea::genius_pipeline::parse_flexible_claim_scope(raw)
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-query error: {e}");
+                                std::process::exit(2);
+                            });
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let tok = resolve_cli_tokenizer();
+            let loaded = babelea::genius_pipeline::load_genius_corpus_from_paths(
+                Path::new(&pack_p),
+                ledger_p.as_deref(),
+                min_tier,
+                None,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("genius-query error: {e}");
+                std::process::exit(1);
+            });
+            let opts = babelea::genius_query::GeniusPackOptions::new(mode, budget)
+                .with_top_k(top_k)
+                .with_scope(scope);
+            let (packed, json_val) =
+                babelea::genius_pipeline::execute_genius_query(&loaded, &query, &opts, &tok);
+            if as_json {
+                println!("{}", json_val.to_json_string());
+            } else {
+                println!(
+                    "genius-query [mode={} tokens={}/{} claims={} included={}]",
+                    packed.mode.as_str(),
+                    packed.used_tokens,
+                    packed.budget_tokens,
+                    packed.selected_claim_ids.len(),
+                    packed.included_occ_ids.len()
+                );
+                if !packed.rendered.is_empty() {
+                    println!("{}", packed.rendered);
+                }
+            }
+        }
+        "genius-compose" => {
+            if args.len() < 4 {
+                usage();
+            }
+            let pack_p = expand_tilde_path(require_positional(&args, 1));
+            let mut roots: Option<Vec<u64>> = None;
+            let mut aliases_val: Option<JsonVal> = None;
+            let mut scopes_val: Option<JsonVal> = None;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--roots" | "--occ" | "--occ-id" => {
+                        let raw = require_flag_value(&args, i);
+                        roots = Some(
+                            babelea::genius_pipeline::parse_occ_id_csv(raw, "--roots")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-compose error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--aliases" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            usage();
+                        };
+                        let parsed = parse_json(raw.trim()).unwrap_or_else(|e| {
+                            eprintln!("genius-compose error: invalid --aliases JSON: {e}");
+                            std::process::exit(2);
+                        });
+                        aliases_val = Some(parsed);
+                        i += 2;
+                    }
+                    "--scopes" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            usage();
+                        };
+                        let parsed = parse_json(raw.trim()).unwrap_or_else(|e| {
+                            eprintln!("genius-compose error: invalid --scopes JSON: {e}");
+                            std::process::exit(2);
+                        });
+                        scopes_val = Some(parsed);
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(root_ids) = roots else {
+                eprintln!("genius-compose error: missing required --roots <occ1,occ2,...>");
+                usage();
+            };
+            let loaded = babelea::genius_pipeline::load_genius_corpus_from_paths(
+                Path::new(&pack_p),
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("genius-compose error: {e}");
+                std::process::exit(1);
+            });
+            let (rep, json_val) = babelea::genius_pipeline::execute_genius_compose(
+                &loaded,
+                &root_ids,
+                aliases_val.as_ref(),
+                scopes_val.as_ref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("genius-compose error: {e}");
+                std::process::exit(1);
+            });
+            if as_json {
+                println!("{}", json_val.to_json_string());
+            } else {
+                println!(
+                    "genius-compose: status={:?} closure={} muc={:?} trace={:?}",
+                    rep.status, rep.closure_occ_ids.len(), rep.muc_occ_ids, rep.sigma_trace
+                );
+            }
+        }
+        "genius-frontier" => {
+            if args.len() < 2 {
+                usage();
+            }
+            let pack_p = expand_tilde_path(require_positional(&args, 1));
+            let mut ledger_p: Option<std::path::PathBuf> = None;
+            let mut targets: Vec<u64> = Vec::new();
+            let mut limit = 32usize;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--ledger" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        ledger_p = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--targets" => {
+                        let raw = require_flag_value(&args, i);
+                        targets = babelea::genius_pipeline::parse_occ_id_csv(raw, "--targets")
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-frontier error: {e}");
+                                std::process::exit(2);
+                            });
+                        i += 2;
+                    }
+                    "--limit" | "--top-k" => {
+                        let raw = require_flag_value(&args, i);
+                        limit = raw.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("genius-frontier error: invalid --limit '{raw}'");
+                            std::process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let loaded = babelea::genius_pipeline::load_genius_corpus_from_paths(
+                Path::new(&pack_p),
+                ledger_p.as_deref(),
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("genius-frontier error: {e}");
+                std::process::exit(1);
+            });
+            let (rep, json_val) =
+                babelea::genius_pipeline::execute_genius_frontier(&loaded, &targets, limit)
+                    .unwrap_or_else(|e| {
+                        eprintln!("genius-frontier error: {e}");
+                        std::process::exit(1);
+                    });
+            if as_json {
+                println!("{}", json_val.to_json_string());
+            } else {
+                println!(
+                    "genius-frontier: actions={} vacuous={} threatened={}",
+                    rep.actions.len(),
+                    rep.vacuous_occ_ids.len(),
+                    rep.threatened_occ_ids.len()
+                );
+                for act in &rep.actions {
+                    println!(
+                        "  [{}] occ={} doc={} restored={} newly_ready={}",
+                        act.action_kind, act.occ_id, act.doc_id, act.restored, act.newly_ready
+                    );
+                }
+            }
+        }
+        "genius-audit-lean" => {
+            if args.len() < 5 {
+                usage();
+            }
+            let mut module_name: Option<String> = None;
+            let mut decl_name: Option<String> = None;
+            let mut lean_bin = std::path::PathBuf::from("lean");
+            let mut work_dir: Option<std::path::PathBuf> = None;
+            let mut ledger_p: Option<std::path::PathBuf> = None;
+            let mut occ_ids: Vec<u64> = Vec::new();
+            let mut context_sha256: Option<[u8; 32]> = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--module" => {
+                        module_name = Some(require_flag_value(&args, i).trim().to_string());
+                        i += 2;
+                    }
+                    "--decl" => {
+                        decl_name = Some(require_flag_value(&args, i).trim().to_string());
+                        i += 2;
+                    }
+                    "--lean-bin" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        lean_bin = std::path::PathBuf::from(raw);
+                        i += 2;
+                    }
+                    "--work-dir" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        work_dir = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--ledger" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        ledger_p = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--occ" | "--occ-id" => {
+                        let raw = require_flag_value(&args, i);
+                        occ_ids = babelea::genius_pipeline::parse_occ_id_csv(raw, "--occ")
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-audit-lean error: {e}");
+                                std::process::exit(2);
+                            });
+                        i += 2;
+                    }
+                    "--context-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        context_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--context-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-audit-lean error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let (Some(mod_n), Some(decl_n)) = (module_name, decl_name) else {
+                eprintln!("genius-audit-lean error: missing required --module <ModName> and --decl <DeclName>");
+                usage();
+            };
+            let req = babelea::genius_pipeline::GeniusLeanAuditRequest {
+                module_name: mod_n,
+                decl_name: decl_n,
+                lean_bin,
+                work_dir,
+                ledger_path: ledger_p,
+                occ_ids,
+                context_sha256,
+                scope: babelea::trust::DEFAULT_CLAIM_SCOPE.to_string(),
+            };
+            let out = babelea::genius_pipeline::execute_genius_audit_lean(&req).unwrap_or_else(|e| {
+                eprintln!("genius-audit-lean error: {e}");
+                std::process::exit(1);
+            });
+            if as_json {
+                println!("{}", out.to_json().to_json_string());
+            } else {
+                println!(
+                    "genius-audit-lean: module={} decl={} formal_pass={} axioms={:?} receipt={}",
+                    out.receipt.module_name,
+                    out.receipt.decl_name,
+                    out.receipt.outcome.is_formal_pass(),
+                    out.receipt.observed_axioms,
+                    out.receipt.commitment_hex()
+                );
+            }
+        }
+        "genius-serve-hosted" => {
+            if args.len() < 2 {
+                usage();
+            }
+            let packs_raw = require_positional(&args, 1);
+            let bpack_paths: Vec<std::path::PathBuf> = packs_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| std::path::PathBuf::from(expand_tilde_path(s)))
+                .collect();
+            if bpack_paths.is_empty() {
+                eprintln!("genius-serve-hosted error: expected at least one .bpack path");
+                usage();
+            }
+            let mut bind_addr = "127.0.0.1:8080".to_string();
+            let mut ledger_p: Option<std::path::PathBuf> = None;
+            let mut secret_env = babelea::genius_pipeline::DEFAULT_HOSTED_SECRET_ENV.to_string();
+            let mut workers = 8usize;
+            let mut rate_capacity = 60u32;
+            let mut rate_refill = 10.0f64;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bind" => {
+                        bind_addr = require_flag_value(&args, i).trim().to_string();
+                        i += 2;
+                    }
+                    "--ledger" => {
+                        let raw = expand_tilde_path(require_flag_value(&args, i));
+                        ledger_p = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--secret-env" => {
+                        secret_env = require_flag_value(&args, i).trim().to_string();
+                        i += 2;
+                    }
+                    "--workers" => {
+                        let raw = require_flag_value(&args, i);
+                        workers = raw.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("genius-serve-hosted error: invalid --workers '{raw}'");
+                            std::process::exit(2);
+                        });
+                        if workers == 0 {
+                            eprintln!("genius-serve-hosted error: --workers must be >= 1");
+                            std::process::exit(2);
+                        }
+                        i += 2;
+                    }
+                    "--rate-capacity" => {
+                        let raw = require_flag_value(&args, i);
+                        rate_capacity = raw.parse::<u32>().unwrap_or_else(|_| {
+                            eprintln!("genius-serve-hosted error: invalid --rate-capacity '{raw}'");
+                            std::process::exit(2);
+                        });
+                        if rate_capacity == 0 {
+                            eprintln!("genius-serve-hosted error: --rate-capacity must be >= 1");
+                            std::process::exit(2);
+                        }
+                        i += 2;
+                    }
+                    "--rate-refill" => {
+                        let raw = require_flag_value(&args, i);
+                        rate_refill = raw.parse::<f64>().unwrap_or_else(|_| {
+                            eprintln!("genius-serve-hosted error: invalid --rate-refill '{raw}'");
+                            std::process::exit(2);
+                        });
+                        if !rate_refill.is_finite() || rate_refill < 0.0 {
+                            eprintln!("genius-serve-hosted error: --rate-refill must be finite >= 0.0");
+                            std::process::exit(2);
+                        }
+                        i += 2;
+                    }
+                    _ => usage(),
+                }
+            }
+            let auth_secret = babelea::genius_pipeline::resolve_hosted_secret_from_env(&secret_env)
+                .unwrap_or_else(|e| {
+                    eprintln!("genius-serve-hosted error: {e}");
+                    std::process::exit(1);
+                });
+            let opts = babelea::genius_pipeline::HostedServeOptions {
+                bpack_paths,
+                bind_addr,
+                ledger_path: ledger_p,
+                auth_secret,
+                worker_threads: workers,
+                rate_capacity,
+                rate_refill_per_sec: rate_refill,
+            };
+            let mut gateway = babelea::genius_pipeline::start_hosted_gateway_from_packs(&opts)
+                .unwrap_or_else(|e| {
+                    eprintln!("genius-serve-hosted error: {e}");
+                    std::process::exit(1);
+                });
+            println!("babelea genius-serve-hosted listening on http://{}", gateway.local_addr());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let stdin = std::io::stdin();
+            let mut line_buf = String::new();
+            loop {
+                line_buf.clear();
+                match stdin.read_line(&mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if matches!(line_buf.trim(), "shutdown" | "quit" | "exit") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            gateway.shutdown();
         }
         "run" => {
             if args.len() < 3 {
