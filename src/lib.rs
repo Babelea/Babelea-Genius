@@ -15,6 +15,7 @@
 pub mod atomize;
 pub mod bpack;
 pub mod code;
+pub mod corpus;
 pub mod derive;
 pub mod entities;
 pub mod fact;
