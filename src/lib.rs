@@ -30,6 +30,7 @@ pub mod pack;
 pub mod reader;
 pub mod reasoning;
 pub mod repack;
+pub mod research;
 pub mod resolve;
 pub mod retrieve;
 pub mod serialize;

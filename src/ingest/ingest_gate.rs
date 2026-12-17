@@ -11,508 +11,7 @@ use crate::text_norm::{content_stems, DedupSignature, DEFAULT_DEDUP_THRESHOLD};
 use crate::tokenizer::{NaiveTokenizer, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum lookahead bytes when scanning an `&...;` HTML character reference (bounds worst-case
-/// runtime strictly to $O(|\text{HTML}|)$ even on inputs packed with unterminated `&` bytes).
-const MAX_ENTITY_LOOKAHEAD: usize = 12;
-
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SuppressedContainer {
-    Nav = 0,
-    Footer = 1,
-    Aside = 2,
-    Svg = 3,
-    Noscript = 4,
-    Template = 5,
-}
-
-#[derive(Default)]
-struct BlockAccumulator {
-    buf: String,
-    last_was_space: bool,
-    text_bytes: usize,
-    tag_bytes: usize,
-    anchor_text_bytes: usize,
-    punct_count: usize,
-    is_heading: bool,
-}
-
-impl BlockAccumulator {
-    fn reset(&mut self) {
-        self.buf.clear();
-        self.last_was_space = false;
-        self.text_bytes = 0;
-        self.tag_bytes = 0;
-        self.anchor_text_bytes = 0;
-        self.punct_count = 0;
-        self.is_heading = false;
-    }
-
-    fn push_char(&mut self, ch: char, in_anchor: bool) {
-        if ch.is_whitespace() || ch == '\u{00a0}' {
-            if !self.buf.is_empty() && !self.last_was_space {
-                self.buf.push(' ');
-                self.last_was_space = true;
-            }
-            return;
-        }
-        if ch.is_control() {
-            return;
-        }
-        let ulen = ch.len_utf8();
-        self.buf.push(ch);
-        self.last_was_space = false;
-        self.text_bytes += ulen;
-        if in_anchor {
-            self.anchor_text_bytes += ulen;
-        }
-        if is_prose_punctuation(ch) {
-            self.punct_count += 1;
-        }
-    }
-
-    fn push_text_slice(&mut self, s: &str, in_anchor: bool) {
-        for ch in s.chars() {
-            self.push_char(ch, in_anchor);
-        }
-    }
-
-    fn flush_into(&mut self, out_blocks: &mut Vec<String>, saw_html_markup: bool) {
-        let trimmed = self.buf.trim();
-        if trimmed.is_empty() || self.text_bytes == 0 {
-            self.reset();
-            return;
-        }
-
-        if !self.is_boilerplate(saw_html_markup) {
-            out_blocks.push(trimmed.to_string());
-        }
-        self.reset();
-    }
-
-    fn is_boilerplate(&self, saw_html_markup: bool) -> bool {
-        if !saw_html_markup {
-            return false;
-        }
-
-        let tb = self.text_bytes;
-        let mb = self.tag_bytes;
-        let total = (tb + mb).max(1);
-        let text_to_tag_density = (tb as f64) / (total as f64);
-        let anchor_ratio = (self.anchor_text_bytes as f64) / (tb.max(1) as f64);
-        let punct_density = (self.punct_count as f64) / (tb.max(1) as f64);
-
-        // 1. Link-heavy menu / breadcrumb clusters lacking prose punctuation.
-        if anchor_ratio > 0.65 && self.punct_count == 0 {
-            return true;
-        }
-        if anchor_ratio > 0.80 && punct_density < 0.015 {
-            return true;
-        }
-
-        // 2. Tag-soup / UI widget blocks with low text-to-tag byte density.
-        if !self.is_heading && mb > 0 {
-            if text_to_tag_density < 0.16 {
-                return true;
-            }
-            if text_to_tag_density < 0.30 && self.punct_count == 0 {
-                return true;
-            }
-        }
-
-        // 3. Short zero-punctuation UI chrome labels (buttons, cookie toggles, menu tabs).
-        !self.is_heading && self.punct_count == 0 && tb < 24 && mb >= tb
-    }
-}
-
-#[inline]
-fn is_prose_punctuation(ch: char) -> bool {
-    matches!(
-        ch,
-        '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
-    )
-}
-
-/// Extract clean prose body paragraphs from `raw` HTML in strict $O(|\text{HTML}|)$ linear time
-/// with zero regexes, zero external dependencies, and zero panic risk on arbitrary UTF-8 or
-/// malformed markup.
-///
-/// Strips `<!-- ... -->` comments, `<script>`, `<style>`, `<nav>`, `<footer>`, `<aside>`, `<svg>`,
-/// `<noscript>`, and `<template>` subtrees, decodes named and numeric HTML entities (`&amp;`,
-/// `&lt;`, `&gt;`, `&quot;`, `&#...;`, `&#x...;`), and filters boilerplate menus/widgets using
-/// text-to-tag byte density and punctuation density.
-pub fn extract_clean_body_from_html(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    let mut saw_html_markup = false;
-    let mut suppressed_stack: Vec<SuppressedContainer> = Vec::new();
-    let mut suppressed_counts = [0usize; 6];
-    let mut anchor_depth: usize = 0;
-    let mut pending_wrapper_tag_bytes: usize = 0;
-    let mut block = BlockAccumulator::default();
-    let mut out_blocks: Vec<String> = Vec::new();
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'<' {
-            // Comment `<!-- ... -->`
-            if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
-                saw_html_markup = true;
-                i += 4;
-                while i + 3 <= len && &bytes[i..i + 3] != b"-->" {
-                    i += 1;
-                }
-                i = if i + 3 <= len { i + 3 } else { len };
-                continue;
-            }
-
-            // CDATA `<![CDATA[ ... ]]>`
-            if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<![cdata[") {
-                saw_html_markup = true;
-                let start = i + 9;
-                let mut cur = start;
-                while cur + 3 <= len && &bytes[cur..cur + 3] != b"]]>" {
-                    cur += 1;
-                }
-                let found_close = cur + 3 <= len;
-                if suppressed_stack.is_empty() {
-                    let content_end = if found_close { cur } else { len };
-                    block.push_text_slice(&raw[start..content_end], anchor_depth > 0);
-                }
-                i = if found_close { cur + 3 } else { len };
-                continue;
-            }
-
-            // Declaration `<!DOCTYPE ...>` or processing instruction `<?...?>`
-            if i + 2 <= len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-                saw_html_markup = true;
-                i = scan_tag_end(bytes, i + 2);
-                continue;
-            }
-
-            // Verify real HTML tag start (`<tag` or `</tag`), preserving literal `<` in math/prose.
-            let is_closing =
-                i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2].is_ascii_alphabetic();
-            let is_opening = i + 1 < len && bytes[i + 1].is_ascii_alphabetic();
-            if !is_closing && !is_opening {
-                if suppressed_stack.is_empty() {
-                    block.push_char('<', anchor_depth > 0);
-                }
-                i += 1;
-                continue;
-            }
-
-            saw_html_markup = true;
-            let tag_start = i;
-            let name_start = if is_closing { i + 2 } else { i + 1 };
-            let mut name_end = name_start;
-            while name_end < len
-                && (bytes[name_end].is_ascii_alphanumeric()
-                    || bytes[name_end] == b'-'
-                    || bytes[name_end] == b':')
-            {
-                name_end += 1;
-            }
-
-            let mut lower_name_buf = [0u8; 16];
-            let name_len = (name_end - name_start).min(lower_name_buf.len());
-            for k in 0..name_len {
-                lower_name_buf[k] = bytes[name_start + k].to_ascii_lowercase();
-            }
-            let tag_name = std::str::from_utf8(&lower_name_buf[..name_len]).unwrap_or("");
-
-            let tag_end = scan_tag_end(bytes, name_end);
-            let tag_byte_len = tag_end - tag_start;
-            let self_closing = !is_closing
-                && (is_void_html_element(tag_name)
-                    || ends_with_self_close(bytes, name_end, tag_end));
-
-            // Raw-text elements `<script>` and `<style>` close strictly at matching `</script>` / `</style>`.
-            if !is_closing && !self_closing && (tag_name == "script" || tag_name == "style") {
-                i = skip_raw_text_element(bytes, tag_end, tag_name.as_bytes());
-                continue;
-            }
-
-            if let Some(sup_kind) = classify_suppressed_container(tag_name) {
-                if is_closing {
-                    if suppressed_counts[sup_kind as usize] > 0 {
-                        while let Some(popped) = suppressed_stack.pop() {
-                            suppressed_counts[popped as usize] -= 1;
-                            if popped == sup_kind {
-                                break;
-                            }
-                        }
-                    }
-                } else if !self_closing {
-                    block.tag_bytes += pending_wrapper_tag_bytes;
-                    pending_wrapper_tag_bytes = 0;
-                    block.flush_into(&mut out_blocks, saw_html_markup);
-                    suppressed_counts[sup_kind as usize] += 1;
-                    suppressed_stack.push(sup_kind);
-                }
-                i = tag_end;
-                continue;
-            }
-
-            if !suppressed_stack.is_empty() {
-                i = tag_end;
-                continue;
-            }
-
-            if tag_name == "a" {
-                block.tag_bytes += tag_byte_len;
-                if is_closing {
-                    anchor_depth = anchor_depth.saturating_sub(1);
-                } else if !self_closing {
-                    anchor_depth += 1;
-                }
-            } else if is_heading_element(tag_name) {
-                if is_closing {
-                    block.flush_into(&mut out_blocks, saw_html_markup);
-                } else {
-                    block.tag_bytes += pending_wrapper_tag_bytes;
-                    pending_wrapper_tag_bytes = 0;
-                    block.flush_into(&mut out_blocks, saw_html_markup);
-                    block.is_heading = true;
-                }
-            } else if is_block_element(tag_name) {
-                if is_closing {
-                    block.tag_bytes += pending_wrapper_tag_bytes;
-                    pending_wrapper_tag_bytes = 0;
-                    block.flush_into(&mut out_blocks, saw_html_markup);
-                } else {
-                    block.tag_bytes += pending_wrapper_tag_bytes;
-                    block.flush_into(&mut out_blocks, saw_html_markup);
-                    // Only penalize heavily attributed block wrappers (e.g. `class="cta-banner"`),
-                    // keeping bare `<p>` / `<div>` wrappers neutral.
-                    pending_wrapper_tag_bytes = tag_byte_len.saturating_sub(8);
-                }
-            } else {
-                block.tag_bytes += tag_byte_len;
-            }
-
-            i = tag_end;
-            continue;
-        }
-
-        if b == b'&' {
-            if suppressed_stack.is_empty() {
-                if let Some((decoded_ch, consumed)) = decode_html_entity(&bytes[i..]) {
-                    block.push_char(decoded_ch, anchor_depth > 0);
-                    i += consumed;
-                    continue;
-                }
-                block.push_char('&', anchor_depth > 0);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Fast contiguous slice scan up to next `<` or `&` (both ASCII, so `i..run_end` is always
-        // a valid UTF-8 boundary).
-        let run_start = i;
-        i += 1;
-        while i < len && bytes[i] != b'<' && bytes[i] != b'&' {
-            i += 1;
-        }
-        if suppressed_stack.is_empty() {
-            if pending_wrapper_tag_bytes > 0 {
-                block.tag_bytes += pending_wrapper_tag_bytes;
-                pending_wrapper_tag_bytes = 0;
-            }
-            block.push_text_slice(&raw[run_start..i], anchor_depth > 0);
-        }
-    }
-
-    block.tag_bytes += pending_wrapper_tag_bytes;
-    block.flush_into(&mut out_blocks, saw_html_markup);
-    out_blocks.join("\n")
-}
-
-#[inline]
-fn scan_tag_end(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    let mut quote: u8 = 0;
-    while pos < len {
-        let c = bytes[pos];
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b'>' {
-            return pos + 1;
-        }
-        pos += 1;
-    }
-    len
-}
-
-#[inline]
-fn ends_with_self_close(bytes: &[u8], attr_start: usize, tag_end: usize) -> bool {
-    if tag_end == 0 || tag_end <= attr_start || bytes.get(tag_end - 1) != Some(&b'>') {
-        return false;
-    }
-    let mut k = tag_end - 1;
-    while k > attr_start && bytes[k - 1].is_ascii_whitespace() {
-        k -= 1;
-    }
-    k > attr_start && bytes[k - 1] == b'/'
-}
-
-fn skip_raw_text_element(bytes: &[u8], mut pos: usize, tag_lower: &[u8]) -> usize {
-    let len = bytes.len();
-    let tlen = tag_lower.len();
-    while pos < len {
-        if bytes[pos] == b'<'
-            && pos + 2 + tlen <= len
-            && bytes[pos + 1] == b'/'
-            && bytes[pos + 2..pos + 2 + tlen].eq_ignore_ascii_case(tag_lower)
-        {
-            let after = pos + 2 + tlen;
-            if after < len && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
-                return scan_tag_end(bytes, after);
-            }
-        }
-        pos += 1;
-    }
-    len
-}
-
-#[inline]
-fn classify_suppressed_container(tag_name: &str) -> Option<SuppressedContainer> {
-    match tag_name {
-        "nav" => Some(SuppressedContainer::Nav),
-        "footer" => Some(SuppressedContainer::Footer),
-        "aside" => Some(SuppressedContainer::Aside),
-        "svg" => Some(SuppressedContainer::Svg),
-        "noscript" => Some(SuppressedContainer::Noscript),
-        "template" => Some(SuppressedContainer::Template),
-        _ => None,
-    }
-}
-
-#[inline]
-fn is_heading_element(tag_name: &str) -> bool {
-    matches!(tag_name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title")
-}
-
-#[inline]
-fn is_void_html_element(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-#[inline]
-fn is_block_element(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "article"
-            | "blockquote"
-            | "br"
-            | "dd"
-            | "div"
-            | "dl"
-            | "dt"
-            | "figcaption"
-            | "figure"
-            | "form"
-            | "header"
-            | "hr"
-            | "li"
-            | "main"
-            | "ol"
-            | "p"
-            | "pre"
-            | "section"
-            | "table"
-            | "tbody"
-            | "td"
-            | "th"
-            | "thead"
-            | "tr"
-            | "ul"
-    )
-}
-
-fn decode_html_entity(slice: &[u8]) -> Option<(char, usize)> {
-    let max_scan = slice.len().min(MAX_ENTITY_LOOKAHEAD);
-    if max_scan < 3 || slice[0] != b'&' {
-        return None;
-    }
-    let semi = slice[1..max_scan].iter().position(|&b| b == b';')? + 1;
-    let body = &slice[1..semi];
-    if body.is_empty() {
-        return None;
-    }
-
-    let decoded = if body[0] == b'#' {
-        let num_body = &body[1..];
-        if num_body.is_empty() {
-            return None;
-        }
-        let code = if num_body[0] == b'x' || num_body[0] == b'X' {
-            let hex = std::str::from_utf8(&num_body[1..]).ok()?;
-            if hex.is_empty() {
-                return None;
-            }
-            u32::from_str_radix(hex, 16).ok()?
-        } else {
-            let dec = std::str::from_utf8(num_body).ok()?;
-            dec.parse::<u32>().ok()?
-        };
-        if code == 0 {
-            return None;
-        }
-        char::from_u32(code)?
-    } else if body.eq_ignore_ascii_case(b"amp") {
-        '&'
-    } else if body.eq_ignore_ascii_case(b"lt") {
-        '<'
-    } else if body.eq_ignore_ascii_case(b"gt") {
-        '>'
-    } else if body.eq_ignore_ascii_case(b"quot") {
-        '"'
-    } else if body.eq_ignore_ascii_case(b"apos") {
-        '\''
-    } else if body.eq_ignore_ascii_case(b"nbsp") {
-        ' '
-    } else if body.eq_ignore_ascii_case(b"ndash") {
-        '\u{2013}'
-    } else if body.eq_ignore_ascii_case(b"mdash") {
-        '\u{2014}'
-    } else if body.eq_ignore_ascii_case(b"copy") {
-        '\u{00a9}'
-    } else if body.eq_ignore_ascii_case(b"reg") {
-        '\u{00ae}'
-    } else {
-        return None;
-    };
-
-    Some((decoded, semi + 1))
-}
+pub use crate::ingest::html_clean::extract_clean_body_from_html;
 
 /// Verdict from Phase 12 `IngestGate` data-only quarantine for untrusted external text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -552,19 +51,20 @@ const PROMPT_INJECTION_PATTERNS: &[(&str, &str)] = &[
     ("管理者権限で実行", "imperative_tool_exec_ja"),
 ];
 
-/// Enforce `IngestGate` data-only quarantine on an incoming statement:
-/// - Strips HTML / script / boilerplate markup via [`extract_clean_body_from_html`] when markup is present.
-/// - Rejects embedded imperative prompt-injection directives (`L0Untrusted` quarantine).
-pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
-    let cleaned = if raw.contains('<') && raw.contains('>') {
-        extract_clean_body_from_html(raw)
-    } else {
-        raw.trim().to_string()
-    };
-    let trimmed = cleaned.trim();
+/// Screen already-extracted plain text against control characters and prompt-injection directives.
+pub fn quarantine_plain_text(text: &str) -> QuarantineVerdict {
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return QuarantineVerdict::QuarantinedDirective {
             reason: "empty_after_html_strip",
+        };
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return QuarantineVerdict::QuarantinedDirective {
+            reason: "control_character_quarantine",
         };
     }
     let lowered = trimmed.to_ascii_lowercase();
@@ -574,6 +74,48 @@ pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
         }
     }
     QuarantineVerdict::CleanData(trimmed.to_string())
+}
+
+pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
+    let cleaned = if raw.contains('<') && raw.contains('>') {
+        extract_clean_body_from_html(raw)
+    } else {
+        raw.trim().to_string()
+    };
+    quarantine_plain_text(&cleaned)
+}
+
+/// Stateful helper bundling [`SurpriseGateConfig`] with data-only prompt-injection quarantine
+/// and State-Transition Surprise Gate evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IngestGate {
+    pub config: SurpriseGateConfig,
+}
+
+impl IngestGate {
+    pub fn new(config: SurpriseGateConfig) -> Self {
+        Self { config }
+    }
+
+    /// Strip HTML markup (including scientific math normalization) and quarantine prompt-injection directives.
+    pub fn quarantine(&self, raw: &str) -> QuarantineVerdict {
+        quarantine_untrusted_statement(raw)
+    }
+
+    /// Quarantine pre-normalized text against control characters and prompt-injection patterns.
+    pub fn quarantine_plain_text(&self, text: &str) -> QuarantineVerdict {
+        quarantine_plain_text(text)
+    }
+
+    /// Evaluate the 3-way State-Transition Surprise Gate $G(x \mid M)$ on clean text.
+    pub fn evaluate(
+        &self,
+        statement: &str,
+        neighborhood: &SurpriseNeighborhood,
+        reliability: f64,
+    ) -> SurpriseEvaluation {
+        evaluate_surprise_gate_detailed(statement, neighborhood, reliability, &self.config)
+    }
 }
 
 /// 3-way LSM write-time routing decision emitted by [`evaluate_surprise_gate`].
