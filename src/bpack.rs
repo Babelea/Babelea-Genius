@@ -2244,6 +2244,12 @@ impl Bpack {
         &self.header
     }
 
+    /// Borrow the underlying raw `.bpack` byte slice (zero-copy `mmap` on Unix).
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+
     #[inline]
     pub fn version(&self) -> u32 {
         self.header.version
