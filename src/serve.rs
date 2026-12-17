@@ -474,7 +474,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
     Ok(val)
 }
 
-fn obj(pairs: Vec<(&str, JsonVal)>) -> JsonVal {
+pub(crate) fn obj(pairs: Vec<(&str, JsonVal)>) -> JsonVal {
     let mut m = BTreeMap::new();
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
@@ -602,7 +602,7 @@ fn err_response(id: JsonVal, code: i64, message: &str) -> JsonVal {
     ])
 }
 
-fn tool_schema(
+pub(crate) fn tool_schema(
     name: &str,
     description: &str,
     props: Vec<(&str, &str, &str)>,
@@ -854,6 +854,7 @@ fn tools_list_result() -> JsonVal {
         ],
         &["query"],
     ));
+    tools.extend(crate::trust::genius_trust_tool_schemas());
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
@@ -2311,9 +2312,13 @@ fn dispatch_tool<T: Tokenizer>(
         other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
             Some(Ok(val)) => Ok(val),
             Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
-            None => Err(DispatchError::UnknownTool(format!(
-                "unknown tool '{other}'"
-            ))),
+            None => match crate::trust::try_dispatch_genius_trust_tool(engine, other, args) {
+                Some(Ok(val)) => Ok(val),
+                Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
+                None => Err(DispatchError::UnknownTool(format!(
+                    "unknown tool '{other}'"
+                ))),
+            },
         },
     }
 }
@@ -2556,7 +2561,10 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 ),
             }
         }
-        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) => {
+        m if m.starts_with("babelea/")
+            || sigma_rpc::is_sigma_rpc_method(m)
+            || crate::trust::is_genius_trust_rpc_method(m) =>
+        {
             match dispatch_tool(engine, tokenizer, m, &params) {
                 Ok(payload) => ok_response(id_val, payload),
                 Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),

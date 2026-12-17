@@ -2404,6 +2404,10 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea sigma-bench [--seed N] [--json]\n  \
      babelea web-search <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
      babelea web-sync <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
+     babelea genius-trust-verify <ledger.jsonl> [--json]\n  \
+     babelea genius-trust-inspect <ledger.jsonl> --occ <id> [--scope <scope>] [--context-sha256 <hex>] [--min-tier <1|2|3>] [--paper-id <id>] [--dep <occ:prem1,prem2>] [--json]\n  \
+     babelea genius-endorse <ledger.jsonl> --occ <id> [--scope <scope>] --context-sha256 <hex> --actor <provider:id[:org]> --kind <upvote|endorse|dispute> [--artifact-sha256 <hex>] [--repo-commit <sha>] [--counterexample-span <start..end>] [--note <text>] [--json]\n  \
+     babelea genius-verify-receipt <ledger.jsonl> --occ <id> [--scope <scope>] --context-sha256 <hex> --outcome <formal_pass|reproduced|refuted|check_failed> --plan-sha256 <hex> --artifact-sha256 <hex> [--actor <provider:id[:org]>] [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -3601,6 +3605,374 @@ fn main() {
                         search_with_provider(&packer, &client, &req, &NaiveTokenizer, now)
                     };
                     run_exec(res);
+                }
+            }
+        }
+        "genius-trust-verify" => {
+            if args.len() < 2 {
+                usage();
+            }
+            let ledger_path = expand_tilde_path(require_positional(&args, 1));
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    _ => usage(),
+                }
+            }
+            match babelea::trust::TrustLedger::open_jsonl(Path::new(&ledger_path)) {
+                Ok(ledger) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("epochs".to_string(), JsonVal::UInt(ledger.head_epoch()));
+                    m.insert(
+                        "ledger_head_sha256".to_string(),
+                        JsonVal::Str(hex_encode_32(&ledger.head_sha256())),
+                    );
+                    m.insert("valid".to_string(), JsonVal::Bool(true));
+                    println!("{}", JsonVal::Obj(m).to_json_string());
+                }
+                Err(err) => {
+                    eprintln!("genius-trust-verify error: {err}");
+                    let mut m = BTreeMap::new();
+                    m.insert("error".to_string(), JsonVal::Str(err.to_string()));
+                    m.insert("valid".to_string(), JsonVal::Bool(false));
+                    println!("{}", JsonVal::Obj(m).to_json_string());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "genius-trust-inspect" => {
+            if args.len() < 4 {
+                usage();
+            }
+            let ledger_path = expand_tilde_path(require_positional(&args, 1));
+            let mut occ_id: Option<u64> = None;
+            let mut scope: Option<String> = None;
+            let mut context_sha256: Option<[u8; 32]> = None;
+            let mut min_tier: Option<babelea::trust::GeniusTrustTier> = None;
+            let mut paper_id: Option<String> = None;
+            let mut deps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--occ" | "--occ-id" => {
+                        let raw = require_flag_value(&args, i);
+                        occ_id = Some(raw.parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("genius-trust-inspect error: invalid --occ '{raw}'");
+                            std::process::exit(2);
+                        }));
+                        i += 2;
+                    }
+                    "--scope" => {
+                        scope = Some(require_flag_value(&args, i).trim().to_string());
+                        i += 2;
+                    }
+                    "--context-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        context_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--context-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-trust-inspect error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--min-tier" => {
+                        let raw = require_flag_value(&args, i);
+                        let n = raw.parse::<u8>().unwrap_or_else(|_| {
+                            eprintln!("genius-trust-inspect error: invalid --min-tier '{raw}' (expected 1, 2, or 3)");
+                            std::process::exit(2);
+                        });
+                        min_tier = Some(babelea::trust::GeniusTrustTier::from_u8(n).unwrap_or_else(|| {
+                            eprintln!("genius-trust-inspect error: --min-tier must be 1, 2, or 3 (got {n})");
+                            std::process::exit(2);
+                        }));
+                        i += 2;
+                    }
+                    "--paper-id" => {
+                        paper_id = Some(require_flag_value(&args, i).trim().to_string());
+                        i += 2;
+                    }
+                    "--dep" => {
+                        let raw = require_flag_value(&args, i);
+                        let (k, v) = babelea::trust::cli_mcp::parse_dep_edge_spec(raw)
+                            .unwrap_or_else(|e| {
+                                eprintln!("genius-trust-inspect error: {e}");
+                                std::process::exit(2);
+                            });
+                        deps.entry(k).or_default().extend(v);
+                        i += 2;
+                    }
+                    "--json" => i += 1,
+                    _ => usage(),
+                }
+            }
+            for list in deps.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            let Some(occ) = occ_id else {
+                eprintln!("genius-trust-inspect error: missing required --occ <id>");
+                usage();
+            };
+            let req = babelea::trust::TrustInspectRequest {
+                occ_id: occ,
+                scope,
+                context_sha256,
+                min_tier,
+                deps,
+                context_map: BTreeMap::new(),
+                paper_id,
+            };
+            match babelea::trust::inspect_trust_ledger_file(Path::new(&ledger_path), &req) {
+                Ok(out) => println!("{}", out.to_json().to_json_string()),
+                Err(err) => {
+                    eprintln!("genius-trust-inspect error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "genius-endorse" => {
+            if args.len() < 10 {
+                usage();
+            }
+            let ledger_path = expand_tilde_path(require_positional(&args, 1));
+            let mut occ_ids: Option<Vec<u64>> = None;
+            let mut scope = babelea::trust::DEFAULT_CLAIM_SCOPE.to_string();
+            let mut context_sha256: Option<[u8; 32]> = None;
+            let mut actor_raw: Option<String> = None;
+            let mut kind_raw: Option<String> = None;
+            let mut artifact_sha256: Option<[u8; 32]> = None;
+            let mut repo_commit: Option<String> = None;
+            let mut counterexample_span: Option<(u64, u64)> = None;
+            let mut note: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--occ" | "--occ-id" => {
+                        let raw = require_flag_value(&args, i);
+                        occ_ids = Some(
+                            babelea::trust::cli_mcp::parse_occ_list_str(raw, "--occ")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-endorse error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--scope" => {
+                        scope = require_flag_value(&args, i).trim().to_string();
+                        i += 2;
+                    }
+                    "--context-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        context_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--context-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-endorse error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--actor" => {
+                        actor_raw = Some(require_flag_value(&args, i).to_string());
+                        i += 2;
+                    }
+                    "--kind" => {
+                        kind_raw = Some(require_flag_value(&args, i).to_string());
+                        i += 2;
+                    }
+                    "--artifact-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        artifact_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--artifact-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-endorse error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--repo-commit" => {
+                        repo_commit = Some(require_flag_value(&args, i).trim().to_string());
+                        i += 2;
+                    }
+                    "--counterexample-span" => {
+                        let raw = require_flag_value(&args, i);
+                        counterexample_span = Some(
+                            babelea::trust::cli_mcp::parse_span_spec(raw, "--counterexample-span")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-endorse error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--note" => {
+                        let Some(v) = args.get(i + 1) else {
+                            usage();
+                        };
+                        note = Some(v.clone());
+                        i += 2;
+                    }
+                    "--json" => i += 1,
+                    _ => usage(),
+                }
+            }
+            let (Some(occs), Some(ctx), Some(act_str), Some(k_str)) =
+                (occ_ids, context_sha256, actor_raw, kind_raw)
+            else {
+                usage();
+            };
+            let action = babelea::trust::EndorseActionKind::parse_strict(&k_str).unwrap_or_else(|e| {
+                eprintln!("genius-endorse error: {e}");
+                std::process::exit(1);
+            });
+            let default_role = match action {
+                babelea::trust::EndorseActionKind::Upvote => babelea::trust::ActorRole::Community,
+                babelea::trust::EndorseActionKind::Endorse
+                | babelea::trust::EndorseActionKind::Dispute => {
+                    babelea::trust::ActorRole::Researcher
+                }
+            };
+            let actor =
+                babelea::trust::ActorIdentity::parse_spec(&act_str, default_role).unwrap_or_else(|e| {
+                    eprintln!("genius-endorse error: {e}");
+                    std::process::exit(1);
+                });
+            let req = babelea::trust::CommunityEndorseRequest {
+                occ_ids: occs,
+                scope,
+                context_sha256: ctx,
+                actor,
+                action,
+                artifact_sha256,
+                repo_commit,
+                counterexample_span,
+                note,
+            };
+            match babelea::trust::apply_community_endorsement_file(Path::new(&ledger_path), &req) {
+                Ok(out) => println!("{}", out.to_json().to_json_string()),
+                Err(err) => {
+                    eprintln!("genius-endorse error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "genius-verify-receipt" => {
+            if args.len() < 12 {
+                usage();
+            }
+            let ledger_path = expand_tilde_path(require_positional(&args, 1));
+            let mut occ_ids: Option<Vec<u64>> = None;
+            let mut scope = babelea::trust::DEFAULT_CLAIM_SCOPE.to_string();
+            let mut context_sha256: Option<[u8; 32]> = None;
+            let mut outcome_raw: Option<String> = None;
+            let mut plan_sha256: Option<[u8; 32]> = None;
+            let mut artifact_sha256: Option<[u8; 32]> = None;
+            let mut actor_raw: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--occ" | "--occ-id" => {
+                        let raw = require_flag_value(&args, i);
+                        occ_ids = Some(
+                            babelea::trust::cli_mcp::parse_occ_list_str(raw, "--occ")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-verify-receipt error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--scope" => {
+                        scope = require_flag_value(&args, i).trim().to_string();
+                        i += 2;
+                    }
+                    "--context-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        context_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--context-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-verify-receipt error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--outcome" => {
+                        outcome_raw = Some(require_flag_value(&args, i).to_string());
+                        i += 2;
+                    }
+                    "--plan-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        plan_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--plan-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-verify-receipt error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--artifact-sha256" => {
+                        let raw = require_flag_value(&args, i);
+                        artifact_sha256 = Some(
+                            babelea::trust::cli_mcp::parse_hex32_arg(raw, "--artifact-sha256")
+                                .unwrap_or_else(|e| {
+                                    eprintln!("genius-verify-receipt error: {e}");
+                                    std::process::exit(2);
+                                }),
+                        );
+                        i += 2;
+                    }
+                    "--actor" => {
+                        actor_raw = Some(require_flag_value(&args, i).to_string());
+                        i += 2;
+                    }
+                    "--json" => i += 1,
+                    _ => usage(),
+                }
+            }
+            let (Some(occs), Some(ctx), Some(out_str), Some(plan), Some(art)) =
+                (occ_ids, context_sha256, outcome_raw, plan_sha256, artifact_sha256)
+            else {
+                usage();
+            };
+            let outcome = babelea::trust::DeterministicReceiptKind::parse_str(&out_str)
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "genius-verify-receipt error: invalid --outcome '{out_str}' (expected formal_pass | reproduced | refuted | check_failed)"
+                    );
+                    std::process::exit(2);
+                });
+            let actor = match actor_raw {
+                Some(spec) => babelea::trust::ActorIdentity::parse_spec(
+                    &spec,
+                    babelea::trust::ActorRole::HostVerifier,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("genius-verify-receipt error: {e}");
+                    std::process::exit(2);
+                }),
+                None => babelea::trust::ActorIdentity::host_verifier(),
+            };
+            let req = babelea::trust::HostVerifyReceiptRequest {
+                occ_ids: occs,
+                scope,
+                context_sha256: ctx,
+                actor,
+                outcome,
+                plan_sha256: plan,
+                artifact_sha256: art,
+            };
+            match babelea::trust::apply_host_verify_receipt_file(Path::new(&ledger_path), &req) {
+                Ok(out) => println!("{}", out.to_json().to_json_string()),
+                Err(err) => {
+                    eprintln!("genius-verify-receipt error: {err}");
+                    std::process::exit(1);
                 }
             }
         }
