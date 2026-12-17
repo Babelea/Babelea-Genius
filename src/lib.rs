@@ -37,6 +37,7 @@ pub mod serve;
 pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
+pub mod trust;
 pub mod tune;
 pub mod web;
 
