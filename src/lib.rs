@@ -22,6 +22,7 @@ pub mod fact;
 pub mod federated;
 pub mod ffi;
 pub mod genius_query;
+pub mod hosted;
 pub mod index;
 pub mod ingest;
 pub mod memory;
@@ -37,6 +38,7 @@ pub mod resolve;
 pub mod retrieve;
 pub mod serialize;
 pub mod serve;
+pub mod sigma {
 pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
