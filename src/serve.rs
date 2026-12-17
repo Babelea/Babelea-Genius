@@ -855,6 +855,7 @@ fn tools_list_result() -> JsonVal {
         &["query"],
     ));
     tools.extend(crate::trust::genius_trust_tool_schemas());
+    tools.extend(crate::genius_pipeline::genius_pipeline_tool_schemas());
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
@@ -2315,9 +2316,15 @@ fn dispatch_tool<T: Tokenizer>(
             None => match crate::trust::try_dispatch_genius_trust_tool(engine, other, args) {
                 Some(Ok(val)) => Ok(val),
                 Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
-                None => Err(DispatchError::UnknownTool(format!(
-                    "unknown tool '{other}'"
-                ))),
+                None => match crate::genius_pipeline::try_dispatch_genius_pipeline_tool(
+                    engine, tokenizer, other, args,
+                ) {
+                    Some(Ok(val)) => Ok(val),
+                    Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
+                    None => Err(DispatchError::UnknownTool(format!(
+                        "unknown tool '{other}'"
+                    ))),
+                },
             },
         },
     }
@@ -2563,7 +2570,8 @@ pub fn handle_rpc_line<T: Tokenizer>(
         }
         m if m.starts_with("babelea/")
             || sigma_rpc::is_sigma_rpc_method(m)
-            || crate::trust::is_genius_trust_rpc_method(m) =>
+            || crate::trust::is_genius_trust_rpc_method(m)
+            || crate::genius_pipeline::is_genius_pipeline_rpc_method(m) =>
         {
             match dispatch_tool(engine, tokenizer, m, &params) {
                 Ok(payload) => ok_response(id_val, payload),

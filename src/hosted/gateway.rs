@@ -409,6 +409,35 @@ impl HostedState {
         entry
     }
 
+    /// Programmatically seed a verified Tier-2/Tier-3 vote from a local [`crate::trust::TrustLedger`]
+    /// into [`HostedState`] at bootstrap without consuming public rate-limit tokens or opening loopback sockets.
+    pub fn seed_verified_vote(
+        &self,
+        claims: &ActorClaims,
+        target: VoteTarget,
+        payload: VotePayload,
+    ) -> AuditEntry {
+        let now = self.now_unix();
+        let action = payload.kind().audit_action();
+        let mut lg = self
+            .ledger
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = lg
+            .votes
+            .upsert_vote(claims, target.clone(), payload, now);
+        let payload_sha = outcome.vote.record_sha256();
+        let entry = lg.audit.append(
+            now,
+            claims.canonical_actor(),
+            action,
+            target.canonical_key(),
+            payload_sha,
+        );
+        self.publish_ledger_snapshot(entry.epoch, entry.entry_sha256);
+        entry
+    }
+
     /// Programmatically record a Tier-1 verification receipt and append it to the audit chain.
     pub fn seed_tier1_receipt(&self, receipt: Tier1Receipt) -> AuditEntry {
         let payload_hash = receipt.digest_sha256();

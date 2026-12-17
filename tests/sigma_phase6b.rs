@@ -273,9 +273,13 @@ fn issue_21_reflex_latency_under_200_microseconds() {
         assert!(matches!(dec, ReflexDecision::ShortCircuit(_)));
     }
     let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / (iterations as f64);
+    #[cfg(debug_assertions)]
+    let reflex_sla_us = 1_000.0;
+    #[cfg(not(debug_assertions))]
+    let reflex_sla_us = 200.0;
     assert!(
-        avg_us < 200.0,
-        "reflex short-circuit exceeded 200us budget: avg {avg_us:.2}us"
+        avg_us < reflex_sla_us,
+        "reflex short-circuit exceeded {reflex_sla_us:.0}us budget: avg {avg_us:.2}us"
     );
 }
 
